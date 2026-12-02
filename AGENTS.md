@@ -65,6 +65,7 @@ below; `scripts/mac/common.sh` holds the shared macOS helper functions
 | `EXTRACT_CREDENTIALS.bat` | `EXTRACT_CREDENTIALS.sh` | `python dump_credentials.py` (identical) |
 | `SHARE_NEW_FIRMWARE.bat` | `SHARE_NEW_FIRMWARE.sh` | `python share_firmware.py` (identical) |
 | `1CLICK_POST_ADB_SETUP.bat` | `1CLICK_POST_ADB_SETUP.sh` | `python post_adb_setup.py` (identical) |
+| `JIO_STB_SETUP.bat` | `JIO_STB_SETUP.sh` | `scripts\start-jio-stb-setup.ps1` / inline |
 | `scripts\ensure-python.bat` | `scripts/ensure-python.sh` | installs `requirements.txt` via `pip` either way |
 
 Key macOS-specific behavioral differences an agent must account for:
@@ -249,6 +250,46 @@ adb install -r -g apks/shevery-release.apk
 adb shell pm grant com.hamondev.shevery android.permission.WRITE_SECURE_SETTINGS
 adb shell pm grant com.hamondev.shevery android.permission.PACKAGE_USAGE_STATS
 ```
+
+---
+
+### Protocol E: WARP Always-On VPN, RAM/CPU Optimization & Core-Setup Preservation
+`JIO_STB_SETUP.sh` (macOS/Linux) and `JIO_STB_SETUP.bat` → `scripts\start-jio-stb-setup.ps1` (Windows) run a
+repeatable maintenance pass on an **already ADB-unlocked** STB. Both take an optional
+`<STB_IP>` or `<STB_IP>:<PORT>` argument (default `192.168.29.50:5555`) and always target
+via `adb -s <TARGET>` so multiple connected devices never conflict. Every step first checks
+whether the relevant package is installed and is a no-op otherwise, so the script is safe to
+re-run at any time.
+
+1. **Cloudflare WARP Always-On VPN.** Sets `private_dns_mode` to `opportunistic` (so DNS-over-TLS
+   doesn't fight WARP's own tunnel), grants `ACTIVATE_VPN`/`RUN_IN_BACKGROUND` appops, whitelists the
+   app from battery/App Standby (`am set-standby-bucket active`, `dumpsys deviceidle whitelist +pkg`),
+   then sets Android's Always-On VPN (`always_on_vpn_app` / `always_on_vpn_lockdown 0` — **lockdown stays
+   off** so the box doesn't lose Wi-Fi/ADB connectivity if WARP fails to connect at boot). Because a TV
+   D-pad cannot click WARP's mobile-style toggle or the system VPN confirmation dialog
+   (`com.android.vpndialogs`), the script automates it: launches WARP, taps the screen center (from
+   `wm size`), and if a VPN confirmation dialog appears, approves it via `input keyevent 22`/`66`, falling
+   back to a `uiautomator dump` + precise tap on the dialog's "OK" bounds if the keyevent approach doesn't
+   dismiss it.
+2. **2GB RAM & CPU Optimization.** Force-stops idle memory-heavy apps and background live-TV tuners,
+   disables non-essential telemetry/bloat packages, caps `max_cached_processes=2`, zeroes all three
+   animation scales, runs `pm trim-caches 500M` + `am kill-all`, and prints `free -m`.
+   > ⚠️ **GUARDRAIL:** Never disables `com.jio.stb.bot` or `com.jio.stbwidget` (required by
+   > `com.iwedia.ui.rjio.launcher.reliance` at boot — disabling either causes a black screen), and keeps
+   > `com.jio.media.jiobeats` (JioSaavn) enabled. It also **does not disable `com.jio.tr069client` /
+   > `insight.tr069.client` on JHS-series (Android 11) hardware** — only on detected legacy JMS-series
+   > (Android 9) boxes — because on JHS boxes that service is what reopens `service.adb.tcp.port=5555` at
+   > cold boot (see Protocol D, step 2, and `post_adb_setup.py`'s `PROTECTED_PACKAGES`). Disabling it on a
+   > JHS box breaks network ADB until the box is re-unlocked over Ethernet.
+3. **Core-setup preservation.** Re-asserts (rather than installs) permissions/state for things the box is
+   assumed to already have: `WRITE_SECURE_SETTINGS`/`PACKAGE_USAGE_STATS` for Shizuku/Shevery, enabling the
+   Google Cast receiver (`mediashell`) and `com.stb.casttoggle` (the "Jio 4K TV" Cast device name),
+   `REQUEST_INSTALL_PACKAGES` for sideload-capable apps (Aurora Store, FX File Explorer, AnExplorer, and a
+   file-manager app whose exact package id isn't otherwise recorded in this repo — verify/edit it in the
+   script if it differs on your box), enabling SmartRemoteService, and reapplying the Wi-Fi
+   sleep/captive-portal fixes.
+
+To disable Always-On VPN at any time: `adb -s <TARGET> shell settings delete secure always_on_vpn_app`.
 
 ---
 

@@ -1,0 +1,295 @@
+<#
+.SYNOPSIS
+  JIO_STB_SETUP — Jio STB (Android TV) ADB setup & recovery script (Windows mirror).
+
+  Windows counterpart of JIO_STB_SETUP.sh. See that file's header for full
+  documentation; this script issues the identical adb/adb-shell commands.
+
+.PARAMETER Target
+  <STB_IP> or <STB_IP>:<PORT>. Defaults to 192.168.29.50:5555.
+#>
+param(
+    [string]$Target = "192.168.29.50:5555"
+)
+
+$ErrorActionPreference = "SilentlyContinue"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot  = Split-Path -Parent $ScriptDir
+
+if ($Target -notmatch ":") { $Target = "$($Target):5555" }
+
+function Resolve-Adb {
+    $candidate = Join-Path $RepoRoot "bin\adb.exe"
+    if (Test-Path $candidate) { return $candidate }
+    $onPath = Get-Command adb.exe -ErrorAction SilentlyContinue
+    if ($onPath) { return $onPath.Source }
+    return "adb"
+}
+$AdbBin = Resolve-Adb
+
+function Adb-Raw { & $AdbBin @args }
+function Sh-OnStb { & $AdbBin -s $Target shell @args }
+function Run-Quiet { Sh-OnStb @args | Out-Null }
+
+function Pkg-Installed($pkg) {
+    $out = (Sh-OnStb pm list packages $pkg) -join "`n"
+    return $out -match "(?m)^package:$([regex]::Escape($pkg))\s*$"
+}
+
+Write-Host "=============================================================="
+Write-Host "  Jio STB ADB Setup & Recovery (Windows) — target: $Target"
+Write-Host "=============================================================="
+
+Write-Host "[*] Connecting to $Target ..."
+Adb-Raw connect $Target | Out-Null
+Start-Sleep -Seconds 1
+
+$devices = (Adb-Raw devices) -join "`n"
+if ($devices -notmatch [regex]::Escape($Target) + "\s+device") {
+    Write-Host "[!] ERROR: $Target is not showing as an authorized ADB device."
+    Write-Host "    - Confirm the STB is powered on and ADB was already enabled."
+    Write-Host "    - Try manually:  $AdbBin connect $Target"
+    exit 1
+}
+Write-Host "[+] Connected."
+
+# ----------------------------------------------------------------------------
+# Hardware series detection (for the tr069client safety gate below)
+# ----------------------------------------------------------------------------
+function Detect-Series {
+    $model = (Sh-OnStb getprop ro.product.model) -join ""
+    $dev   = (Sh-OnStb getprop ro.product.device) -join ""
+    $combined = "$model $dev".ToUpper()
+    if ($combined -match "JHS") { return "JHS" }   # Android 11 / JioOS 2.0 — tr069client is ADB-critical
+    if ($combined -match "JMS") { return "JMS" }   # Android 9 legacy — documented-safe to disable
+    return "JHS"                                    # unknown hardware -> fail safe
+}
+
+# ----------------------------------------------------------------------------
+# [1/3] Cloudflare WARP Always-On VPN
+# ----------------------------------------------------------------------------
+$WarpPkg = "com.cloudflare.onedotonedotonedotone"
+
+function Activate-WarpUi {
+    Write-Host "  [*] Checking WARP tunnel state (tun0)..."
+    $tun = (Sh-OnStb ip addr show tun0) -join "`n"
+    if ($tun -match "tun0") {
+        Write-Host "  [+] WARP tunnel already active (tun0 present). Skipping UI automation."
+        return
+    }
+
+    Write-Host "  [*] tun0 not up — launching WARP (D-pad can't reach its mobile-style toggle,"
+    Write-Host "      so this taps it automatically)..."
+    Run-Quiet monkey -p $WarpPkg -c android.intent.category.LAUNCHER 1
+    Start-Sleep -Seconds 3
+
+    $sizeOut = (Sh-OnStb wm size) -join "`n"
+    $cx = 540; $cy = 960
+    if ($sizeOut -match "(\d+)x(\d+)") {
+        $w = [int]$Matches[1]; $h = [int]$Matches[2]
+        if ($w -gt 0 -and $h -gt 0) { $cx = [int]($w / 2); $cy = [int]($h / 2) }
+    }
+    Write-Host "  [*] Tapping WARP's connect toggle at ($cx,$cy)..."
+    Run-Quiet input tap $cx $cy
+    Start-Sleep -Seconds 2
+
+    $winDump = (Sh-OnStb dumpsys window windows) -join "`n"
+    if ($winDump -match "(?i)vpndialogs") {
+        Write-Host "  [*] Android VPN confirmation dialog detected — auto-approving..."
+        Run-Quiet input keyevent 22   # DPAD_RIGHT onto the OK button
+        Start-Sleep -Milliseconds 500
+        Run-Quiet input keyevent 66   # ENTER
+        Start-Sleep -Seconds 1
+
+        $winDump2 = (Sh-OnStb dumpsys window windows) -join "`n"
+        if ($winDump2 -match "(?i)vpndialogs") {
+            Write-Host "  [*] Dialog still open — using uiautomator dump to tap OK precisely..."
+            Run-Quiet uiautomator dump /sdcard/warp_vpn_dialog.xml
+            $dump = (Sh-OnStb cat /sdcard/warp_vpn_dialog.xml) -join "`n"
+            if ($dump -match 'text="OK"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"') {
+                $x1 = [int]$Matches[1]; $y1 = [int]$Matches[2]
+                $x2 = [int]$Matches[3]; $y2 = [int]$Matches[4]
+                $tx = [int](($x1 + $x2) / 2); $ty = [int](($y1 + $y2) / 2)
+                Write-Host "  [*] Tapping OK button at ($tx,$ty)..."
+                Run-Quiet input tap $tx $ty
+            }
+            Run-Quiet rm -f /sdcard/warp_vpn_dialog.xml
+        }
+    }
+
+    Start-Sleep -Seconds 2
+    $tunAfter = (Sh-OnStb ip addr show tun0) -join "`n"
+    if ($tunAfter -match "tun0") {
+        Write-Host "  [+] SUCCESS: WARP tunnel is up (tun0 active)."
+    } else {
+        Write-Host "  [!] WARP tunnel still not detected — you may need to approve the"
+        Write-Host "      on-screen toggle/dialog once manually with the remote."
+    }
+}
+
+function Setup-Warp {
+    Write-Host ""
+    Write-Host "--------------------------------------------------------------"
+    Write-Host "  [1/3] Cloudflare WARP Always-On VPN"
+    Write-Host "--------------------------------------------------------------"
+    if (-not (Pkg-Installed $WarpPkg)) {
+        Write-Host "  [*] $WarpPkg not installed on this box — skipping WARP setup."
+        return
+    }
+
+    Write-Host "  [*] Setting opportunistic Private DNS (avoids DoT clash with WARP)..."
+    Run-Quiet settings put global private_dns_mode opportunistic
+
+    Write-Host "  [*] Granting WARP VPN + background-run permissions..."
+    Run-Quiet appops set $WarpPkg ACTIVATE_VPN allow
+    Run-Quiet appops set $WarpPkg RUN_IN_BACKGROUND allow
+    Run-Quiet am set-standby-bucket $WarpPkg active
+    Run-Quiet dumpsys deviceidle whitelist "+$WarpPkg"
+
+    Write-Host "  [*] Enabling Always-On VPN (lockdown OFF so ADB/Wi-Fi survive boot)..."
+    Run-Quiet settings put secure always_on_vpn_app $WarpPkg
+    Run-Quiet settings put secure always_on_vpn_lockdown 0
+
+    Activate-WarpUi
+}
+
+# ----------------------------------------------------------------------------
+# [2/3] 2GB RAM & CPU Optimization
+# ----------------------------------------------------------------------------
+$IdleMemoryApps = @(
+    "com.gxnet.castle.indiatv", "com.adguard.dnstoggle", "in.startv.hotstar",
+    "cm.aptoidetv.pt", "com.aurora.store", "com.jio.store",
+    "com.jio.media.jiotvplus", "com.netflix.ninja"
+)
+$LiveTvTuners = @(
+    "com.iwedia.tvinput", "com.jio.stb.catv", "com.jio.media.livetv", "com.jio.stb.tifextn"
+)
+# Legacy (Android 9 / JMS-series) TR-069 clients only — see Detect-Series gate below.
+$TelemetryBloat = @(
+    "insight.tr069.client", "com.jio.tr069client", "com.jio.myhome.mediasharedmp",
+    "com.jio.dialserver", "com.jio.jiocall", "com.jio.media.jionewsstb",
+    "com.jio.jiocloudpc", "com.jio.jiopay", "com.jiostb.jiogames",
+    "com.aksys.jiogamepad", "com.teamviewer.quicksupport.addon.jio_stb",
+    "com.jio.product.exploremyremote"
+)
+# CRITICAL GUARDRAIL — never disabled/stopped by this script, on any model.
+$ProtectedRamPackages = @("com.jio.stb.bot", "com.jio.stbwidget", "com.jio.media.jiobeats")
+
+function Optimize-RamCpu {
+    Write-Host ""
+    Write-Host "--------------------------------------------------------------"
+    Write-Host "  [2/3] 2GB RAM & CPU Optimization"
+    Write-Host "--------------------------------------------------------------"
+
+    $series = Detect-Series
+    Write-Host "  [*] Detected hardware series: $series"
+
+    Write-Host "  [*] Force-stopping idle memory-heavy apps and background TV tuners..."
+    foreach ($pkg in ($IdleMemoryApps + $LiveTvTuners)) {
+        if ($ProtectedRamPackages -contains $pkg) { continue }
+        if (Pkg-Installed $pkg) {
+            Write-Host "      - $pkg"
+            Run-Quiet am force-stop $pkg
+        }
+    }
+
+    Write-Host "  [*] Disabling non-essential telemetry/bloat packages..."
+    foreach ($pkg in $TelemetryBloat) {
+        if ($ProtectedRamPackages -contains $pkg) { continue }
+        if ($series -eq "JHS" -and ($pkg -eq "com.jio.tr069client" -or $pkg -eq "insight.tr069.client")) {
+            Write-Host "      - SKIPPED $pkg (CRITICAL on JHS/Android 11 boxes — keeps ADB TCP 5555"
+            Write-Host "        open on cold boot; see AGENTS.md Protocol D). Disabling it here would"
+            Write-Host "        have broken network ADB on the next reboot of this box."
+            continue
+        }
+        if (Pkg-Installed $pkg) {
+            Write-Host "      - $pkg"
+            Run-Quiet pm disable-user --user 0 $pkg
+            Run-Quiet am force-stop $pkg
+        }
+    }
+
+    Write-Host "  [+] Guardrail: com.jio.stb.bot / com.jio.stbwidget left untouched (boot-critical"
+    Write-Host "      for com.iwedia.ui.rjio.launcher.reliance — disabling causes a black screen)."
+    if (Pkg-Installed "com.jio.media.jiobeats") {
+        Run-Quiet pm enable com.jio.media.jiobeats
+        Write-Host "  [+] com.jio.media.jiobeats (JioSaavn) kept enabled, as requested."
+    }
+
+    Write-Host "  [*] Capping cached background processes (max_cached_processes=2)..."
+    Run-Quiet settings put global activity_manager_constants max_cached_processes=2
+
+    Write-Host "  [*] Disabling UI animation scales..."
+    Run-Quiet settings put global window_animation_scale 0
+    Run-Quiet settings put global transition_animation_scale 0
+    Run-Quiet settings put global animator_duration_scale 0
+
+    Write-Host "  [*] Trimming app caches (500MB) and killing cached processes..."
+    Run-Quiet pm trim-caches 500M
+    Run-Quiet am kill-all
+
+    Write-Host "  [+] Current memory status on the STB:"
+    $mem = Sh-OnStb free -m
+    if (-not $mem) { $mem = (Sh-OnStb cat /proc/meminfo) | Select-Object -First 5 }
+    $mem | ForEach-Object { Write-Host "      $_" }
+}
+
+# ----------------------------------------------------------------------------
+# [3/3] Re-assert core setup (Shizuku, Cast, installers, SmartRemoteService, Wi-Fi)
+# ----------------------------------------------------------------------------
+function Preserve-CoreSetup {
+    Write-Host ""
+    Write-Host "--------------------------------------------------------------"
+    Write-Host "  [3/3] Re-asserting Core Setup (Shizuku, Cast, installers, Wi-Fi fixes)"
+    Write-Host "--------------------------------------------------------------"
+
+    Write-Host "  [*] Re-granting Shizuku / Shevery permissions (if installed)..."
+    foreach ($pkg in @("com.hamondev.shevery", "moe.shizuku.privileged.api")) {
+        if (Pkg-Installed $pkg) {
+            Run-Quiet pm grant $pkg android.permission.WRITE_SECURE_SETTINGS
+            Run-Quiet pm grant $pkg android.permission.PACKAGE_USAGE_STATS
+        }
+    }
+
+    if (Pkg-Installed "com.google.android.apps.mediashell") {
+        Write-Host "  [*] Verifying Google Cast receiver (mediashell) is enabled..."
+        Run-Quiet pm enable com.google.android.apps.mediashell
+    }
+    if (Pkg-Installed "com.stb.casttoggle") {
+        Write-Host "  [*] Re-enabling com.stb.casttoggle (Cast toggle helper -> device name 'Jio 4K TV')..."
+        Run-Quiet pm enable com.stb.casttoggle
+        Run-Quiet am force-stop com.stb.casttoggle
+    }
+
+    # NOTE: "SmartRemoteService" and "Modern File Manager" have no package id
+    # referenced anywhere else in this repo — the ids below are best-effort;
+    # edit these two lists if your box's actual package names differ.
+    Write-Host "  [*] Re-granting REQUEST_INSTALL_PACKAGES for sideload-capable apps..."
+    foreach ($pkg in @("com.aurora.store", "nextapp.fx", "dev.dworks.apps.anexplorer", "dev.dworks.apps.anexplorer.pro")) {
+        if (Pkg-Installed $pkg) { Run-Quiet appops set $pkg REQUEST_INSTALL_PACKAGES allow }
+    }
+    foreach ($pkg in @("com.modern.filemanager", "com.simplemobiletools.filemanager.pro")) {
+        if (Pkg-Installed $pkg) { Run-Quiet appops set $pkg REQUEST_INSTALL_PACKAGES allow }
+    }
+
+    foreach ($pkg in @("com.jio.smartremoteservice", "com.iwedia.smartremoteservice")) {
+        if (Pkg-Installed $pkg) { Run-Quiet pm enable $pkg }
+    }
+
+    Write-Host "  [*] Re-applying Wi-Fi sleep & captive-portal fixes..."
+    Run-Quiet settings put global wifi_sleep_policy 2
+    Run-Quiet settings put global captive_portal_mode 0
+    Run-Quiet settings put global captive_portal_detection_enabled 0
+}
+
+Setup-Warp
+Optimize-RamCpu
+Preserve-CoreSetup
+
+Write-Host ""
+Write-Host "=============================================================="
+Write-Host "  [DONE] Jio STB setup/recovery pass complete for $Target"
+Write-Host "=============================================================="
+Write-Host "  Disable Always-On VPN anytime with:"
+Write-Host "    $AdbBin -s $Target shell settings delete secure always_on_vpn_app"
+Write-Host "=============================================================="

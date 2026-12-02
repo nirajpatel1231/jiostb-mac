@@ -255,6 +255,55 @@ It is installed and enabled automatically during **1-Click Full Setup**, or sele
 > [!TIP]
 > For complete instructions on permanently replacing the iWedia launcher, configuring custom button mappings, and logging into JioTV+ on any non-Jio ISP using mobile OTP, see the **[`DEBLOAT_GUIDE.md`](DEBLOAT_GUIDE.md)**!
 
+### Cloudflare WARP Always-On VPN & 2GB RAM Optimization (`JIO_STB_SETUP`)
+
+Beyond the 1-Click debloat script, `JIO_STB_SETUP.sh` / `JIO_STB_SETUP.bat` run a repeatable maintenance
+pass tailored for 2GB-RAM boxes: it turns on Cloudflare 1.1.1.1's **Always-On WARP VPN**, auto-approves the
+D-pad-unreachable VPN confirmation dialog, force-stops/disables memory-heavy and telemetry packages
+(without ever touching the packages the stock launcher needs at boot), and re-asserts the box's existing
+Shizuku / Google Cast / sideload-installer setup.
+
+```bash
+# macOS / Linux
+./JIO_STB_SETUP.sh 192.168.29.50:5555
+```
+```powershell
+:: Windows
+JIO_STB_SETUP.bat 192.168.29.50:5555
+```
+
+**Important tip for Jio apps (JioTV+, JioHotstar, JioSaavn):** Indian streaming apps block VPNs — because
+WARP routes your traffic through Cloudflare's encrypted tunnel, apps like JioTV+, JioHotstar, or SonyLIV may
+show a "VPN/Proxy detected" or region error while WARP is connected. Use **Split Tunneling** inside the
+1.1.1.1 app instead of disabling WARP entirely:
+1. Open 1.1.1.1 on your TV → click the Menu (`≡`) icon in the top-right → Advanced → Connection options →
+   Manage excluded apps.
+2. Add JioTV+, JioHotstar, JioSaavn, and SonyLIV to the excluded list so they bypass WARP and use your
+   regular Jio connection, while everything else (e.g. NetMirror) stays routed through WARP.
+
+**How to make WARP auto-connect after reboot (Always-On VPN):** `JIO_STB_SETUP` sets this for you, but to
+do it by hand from your Mac/PC's terminal:
+```bash
+adb -s <stb_ip>:5555 shell settings put secure always_on_vpn_app com.cloudflare.onedotonedotonedotone
+adb -s <stb_ip>:5555 shell settings put secure always_on_vpn_lockdown 0
+```
+* `always_on_vpn_app` tells Android to automatically start and reconnect Cloudflare WARP
+  (`com.cloudflare.onedotonedotonedotone`) at boot and whenever the connection drops.
+* `always_on_vpn_lockdown 0` keeps lockdown mode off so your STB still has normal Wi-Fi/ADB connectivity
+  during boot before WARP finishes connecting — **never set this to `1`**, or you could get locked out if
+  WARP fails to connect.
+
+To disable Always-On VPN at any time:
+```bash
+adb -s <stb_ip>:5555 shell settings delete secure always_on_vpn_app
+```
+
+> [!WARNING]
+> `JIO_STB_SETUP` deliberately does **not** disable `com.jio.tr069client` on JHS-series (Android 11, e.g.
+> JHSC200/JHSD200) hardware, even though it's a common "telemetry" disable target elsewhere — on these
+> boxes it's what reopens ADB's TCP port 5555 at cold boot (see `AGENTS.md` Protocol D/E). It's only
+> disabled on detected legacy JMS-series (Android 9) boxes, where that's documented as safe.
+
 ---
 
 ## ❓ Frequently Asked Questions & Troubleshooting
@@ -594,6 +643,7 @@ jio-fota-toolkit/
 ├── ⚡ UNLOCK_ADB_WIFI.bat / .sh        # 1-Click: ADB Unlock via Wi-Fi Hotspot       (Windows / macOS)
 ├── ⚡ UNLOCK_ADB_ORIGINAL_LAB.bat / .sh# 1-Click: Legacy Zero-401 standalone lab     (Windows / macOS)
 ├── ⚡ 1CLICK_POST_ADB_SETUP.bat / .sh  # 1-Click: Complete Debloat, Monet Launcher & Hotkeys
+├── ⚡ JIO_STB_SETUP.bat / .sh          # 1-Click: WARP Always-On VPN, RAM/CPU optimization & core-setup preserve
 ├── ⚡ CAPTURE_FIRMWARE_ETHERNET.bat / .sh # 1-Click: Firmware Capture via Ethernet
 ├── ⚡ CAPTURE_FIRMWARE_WIFI.bat / .sh  # 1-Click: Firmware Capture via Wi-Fi Hotspot
 ├── ⚡ RUN_ETHERNET_LAB.bat / .sh       # 1-Click: Alias for the Ethernet FOTA lab
@@ -651,6 +701,7 @@ jio-fota-toolkit/
     ├── start-ethernet-lab.ps1 / .sh
     ├── start-wifi-lab.ps1 / .sh
     ├── stop-labs.ps1 / .sh
+    ├── start-jio-stb-setup.ps1         # Windows backend for JIO_STB_SETUP.bat (JIO_STB_SETUP.sh is self-contained)
     ├── ensure-python.bat / .sh         # Dependency check & auto-installer
     ├── run-acs-window.bat / .sh        # Launches the Mock ACS server in its own console window
     └── 📂 mac/
