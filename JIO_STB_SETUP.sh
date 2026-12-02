@@ -234,6 +234,74 @@ setup_warp() {
     runq settings put secure always_on_vpn_lockdown 0
 
     activate_warp_ui
+    configure_warp_split_tunnel
+}
+
+# ----------------------------------------------------------------------------
+# WARP split-tunnel exclusions
+#
+# Indian streaming apps often flag WARP-routed traffic as "VPN/proxy
+# detected". Rather than leaving Always-On WARP enabled globally (which
+# breaks them) or disabling WARP outright, this excludes just the streaming
+# apps from WARP's tunnel via 1.1.1.1's own "Manage excluded apps" screen —
+# reached via its hamburger Menu -> Advanced -> Connection options, none of
+# which is D-pad-navigable, so jio_tap drives all of it. Exclusions are
+# saved by the WARP app itself in its own local storage as each is toggled.
+# ----------------------------------------------------------------------------
+SPLIT_TUNNEL_APPS=(
+    "JioTV+"
+    "JioHotstar"
+    "JioSaavn"
+    "SonyLIV"
+    "Prime Video"
+)
+
+configure_warp_split_tunnel() {
+    echo "  [*] Configuring WARP split-tunnel exclusions (JioTV+, JioHotstar, JioSaavn,"
+    echo "      SonyLIV, Prime Video bypass WARP; everything else stays tunneled)..."
+
+    runq monkey -p "$WARP_PKG" -c android.intent.category.LAUNCHER 1
+    sleep 2
+
+    if ! { jio_tap "Menu" 2 || jio_tap "More options" 2 || jio_tap "Navigation menu" 2 \
+           || jio_tap "Open navigation drawer" 2; }; then
+        echo "  [!] Could not locate WARP's Menu (≡) icon by text/content-desc — skipping"
+        echo "      split-tunnel automation this run. Exclude apps manually: Menu -> Advanced"
+        echo "      -> Connection options -> Manage excluded apps."
+        return 1
+    fi
+    sleep 1
+
+    if ! jio_tap "Advanced" 3; then
+        echo "  [!] Could not find \"Advanced\" after opening the menu — skipping split-tunnel automation."
+        return 1
+    fi
+    sleep 1
+
+    jio_tap "Connection options" 3   # optional hop on some WARP versions; not fatal if absent
+    sleep 1
+
+    if ! { jio_tap "Manage excluded apps" 3 || jio_tap "Excluded apps" 3; }; then
+        echo "  [!] Could not find the excluded-apps screen — skipping split-tunnel automation."
+        return 1
+    fi
+    sleep 1
+
+    local app excluded=0
+    for app in "${SPLIT_TUNNEL_APPS[@]}"; do
+        if jio_tap "$app" 3; then
+            echo "      - Excluded $app from WARP."
+            excluded=$((excluded + 1))
+        else
+            echo "      - $app not found in the app list (not installed on this box) — skipped."
+        fi
+        sleep 1
+    done
+
+    jio_tap "Save" 2   # some WARP builds need an explicit Save/Apply tap; harmless no-op otherwise
+
+    echo "  [+] Split-tunnel exclusions applied for $excluded/${#SPLIT_TUNNEL_APPS[@]} app(s)"
+    echo "      (persisted in 1.1.1.1's own local storage)."
 }
 
 # ----------------------------------------------------------------------------

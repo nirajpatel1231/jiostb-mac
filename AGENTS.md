@@ -282,7 +282,14 @@ these two instead of hand-rolling another `uiautomator dump`/coordinate-math blo
    driven entirely by the helpers above: launches WARP, taps through first-run onboarding
    (`jio_tap "Get Started" 2`, `jio_tap "Done" 2`, `jio_tap "Accept" 2` — each a no-op if that screen
    doesn't appear), taps the power toggle (`jio_tap_center`), then approves the system VPN confirmation
-   dialog (`jio_tap "OK" 4`) — zero manual remote clicks for first-time WARP setup.
+   dialog (`jio_tap "OK" 4`) — zero manual remote clicks for first-time WARP setup. Immediately after,
+   `configure_warp_split_tunnel`/`Set-WarpSplitTunnel` drives 1.1.1.1's own Menu (≡) → Advanced →
+   Connection options → Manage excluded apps screen via `jio_tap`, then excludes JioTV+, JioHotstar,
+   JioSaavn, SonyLIV, and Prime Video from the tunnel (these Indian streaming apps otherwise show a
+   "VPN/Proxy detected" error) — WARP persists each exclusion to its own local storage as it's toggled.
+   Each navigation hop is gated: a missing "Advanced" or "Manage excluded apps" screen aborts the rest of
+   this sub-step (logged, non-fatal to the overall script) rather than tapping blind on an unexpected
+   screen; "Connection options" is the one optional hop, since not every WARP build inserts it.
 2. **2GB RAM & CPU Optimization.** Force-stops idle memory-heavy apps and background live-TV tuners,
    disables non-essential telemetry/bloat packages, caps `max_cached_processes=2`, zeroes all three
    animation scales, runs `pm trim-caches 500M` + `am kill-all`, and prints `free -m`.

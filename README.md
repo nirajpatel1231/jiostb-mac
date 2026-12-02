@@ -259,9 +259,10 @@ It is installed and enabled automatically during **1-Click Full Setup**, or sele
 
 Beyond the 1-Click debloat script, `JIO_STB_SETUP.sh` / `JIO_STB_SETUP.bat` run a repeatable maintenance
 pass tailored for 2GB-RAM boxes: it turns on Cloudflare 1.1.1.1's **Always-On WARP VPN**, auto-approves the
-D-pad-unreachable VPN confirmation dialog, force-stops/disables memory-heavy and telemetry packages
-(without ever touching the packages the stock launcher needs at boot), and re-asserts the box's existing
-Shizuku / Google Cast / sideload-installer setup.
+D-pad-unreachable VPN confirmation dialog, **automatically split-tunnels the Jio/Indian streaming apps out
+of WARP** (see below), force-stops/disables memory-heavy and telemetry packages (without ever touching the
+packages the stock launcher needs at boot), and re-asserts the box's existing Shizuku / Google Cast /
+sideload-installer setup.
 
 ```bash
 # macOS / Linux
@@ -272,14 +273,16 @@ Shizuku / Google Cast / sideload-installer setup.
 JIO_STB_SETUP.bat 192.168.29.50:5555
 ```
 
-**Important tip for Jio apps (JioTV+, JioHotstar, JioSaavn):** Indian streaming apps block VPNs — because
-WARP routes your traffic through Cloudflare's encrypted tunnel, apps like JioTV+, JioHotstar, or SonyLIV may
-show a "VPN/Proxy detected" or region error while WARP is connected. Use **Split Tunneling** inside the
-1.1.1.1 app instead of disabling WARP entirely:
+**Important tip for Jio apps (JioTV+, JioHotstar, JioSaavn, SonyLIV, Prime Video):** Indian streaming apps
+block VPNs — because WARP routes your traffic through Cloudflare's encrypted tunnel, these apps may show a
+"VPN/Proxy detected" or region error while WARP is connected. `JIO_STB_SETUP` now does this for you
+automatically (via the `jio_tap` D-pad-automation helper, since none of this menu is remote-navigable), but
+to do it by hand inside the 1.1.1.1 app's own **Split Tunneling** screen instead of disabling WARP entirely:
 1. Open 1.1.1.1 on your TV → click the Menu (`≡`) icon in the top-right → Advanced → Connection options →
    Manage excluded apps.
-2. Add JioTV+, JioHotstar, JioSaavn, and SonyLIV to the excluded list so they bypass WARP and use your
-   regular Jio connection, while everything else (e.g. NetMirror) stays routed through WARP.
+2. Add JioTV+, JioHotstar, JioSaavn, SonyLIV, and Prime Video to the excluded list so they bypass WARP and
+   use your regular Jio connection, while everything else (e.g. NetMirror) stays routed through WARP.
+   Exclusions are saved by the WARP app itself, in its own local storage, the moment each is toggled.
 
 **How to make WARP auto-connect after reboot (Always-On VPN):** `JIO_STB_SETUP` sets this for you, but to
 do it by hand from your Mac/PC's terminal:

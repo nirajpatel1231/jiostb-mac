@@ -197,6 +197,71 @@ function Setup-Warp {
     Run-Quiet settings put secure always_on_vpn_lockdown 0
 
     Activate-WarpUi
+    Set-WarpSplitTunnel
+}
+
+# ----------------------------------------------------------------------------
+# WARP split-tunnel exclusions
+#
+# Indian streaming apps often flag WARP-routed traffic as "VPN/proxy
+# detected". Rather than leaving Always-On WARP enabled globally (which
+# breaks them) or disabling WARP outright, this excludes just the streaming
+# apps from WARP's tunnel via 1.1.1.1's own "Manage excluded apps" screen —
+# reached via its hamburger Menu -> Advanced -> Connection options, none of
+# which is D-pad-navigable, so Invoke-JioTap drives all of it. Exclusions
+# are saved by the WARP app itself in its own local storage as each is
+# toggled.
+# ----------------------------------------------------------------------------
+$SplitTunnelApps = @("JioTV+", "JioHotstar", "JioSaavn", "SonyLIV", "Prime Video")
+
+function Set-WarpSplitTunnel {
+    Write-Host "  [*] Configuring WARP split-tunnel exclusions (JioTV+, JioHotstar, JioSaavn,"
+    Write-Host "      SonyLIV, Prime Video bypass WARP; everything else stays tunneled)..."
+
+    Run-Quiet monkey -p $WarpPkg -c android.intent.category.LAUNCHER 1
+    Start-Sleep -Seconds 2
+
+    $menuFound = (Invoke-JioTap "Menu" 2) -or (Invoke-JioTap "More options" 2) `
+        -or (Invoke-JioTap "Navigation menu" 2) -or (Invoke-JioTap "Open navigation drawer" 2)
+    if (-not $menuFound) {
+        Write-Host "  [!] Could not locate WARP's Menu icon by text/content-desc — skipping"
+        Write-Host "      split-tunnel automation this run. Exclude apps manually: Menu ->"
+        Write-Host "      Advanced -> Connection options -> Manage excluded apps."
+        return
+    }
+    Start-Sleep -Seconds 1
+
+    if (-not (Invoke-JioTap "Advanced" 3)) {
+        Write-Host "  [!] Could not find `"Advanced`" after opening the menu — skipping split-tunnel automation."
+        return
+    }
+    Start-Sleep -Seconds 1
+
+    Invoke-JioTap "Connection options" 3 | Out-Null   # optional hop on some WARP versions; not fatal if absent
+    Start-Sleep -Seconds 1
+
+    $excludedScreenFound = (Invoke-JioTap "Manage excluded apps" 3) -or (Invoke-JioTap "Excluded apps" 3)
+    if (-not $excludedScreenFound) {
+        Write-Host "  [!] Could not find the excluded-apps screen — skipping split-tunnel automation."
+        return
+    }
+    Start-Sleep -Seconds 1
+
+    $excluded = 0
+    foreach ($app in $SplitTunnelApps) {
+        if (Invoke-JioTap $app 3) {
+            Write-Host "      - Excluded $app from WARP."
+            $excluded++
+        } else {
+            Write-Host "      - $app not found in the app list (not installed on this box) — skipped."
+        }
+        Start-Sleep -Seconds 1
+    }
+
+    Invoke-JioTap "Save" 2 | Out-Null   # some WARP builds need an explicit Save/Apply tap; harmless no-op otherwise
+
+    Write-Host "  [+] Split-tunnel exclusions applied for $excluded/$($SplitTunnelApps.Count) app(s)"
+    Write-Host "      (persisted in 1.1.1.1's own local storage)."
 }
 
 # ----------------------------------------------------------------------------
