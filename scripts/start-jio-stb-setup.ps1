@@ -66,6 +66,73 @@ function Detect-Series {
 }
 
 # ----------------------------------------------------------------------------
+# Generic UI automation helpers
+#
+# A Jio remote's D-pad cannot focus/click controls in a portrait mobile-style
+# APK (Cloudflare WARP, Shizuku's pairing screen, ...) or in an Android system
+# dialog (VpnDialogs' "OK", a permission prompt) that wasn't built for D-pad
+# navigation. These two helpers tap such controls directly via coordinates,
+# so any future automation step can reuse them instead of hand-rolling its
+# own uiautomator-dump/tap logic.
+# ----------------------------------------------------------------------------
+
+# Invoke-JioTap <SearchText> [TimeoutSeconds=5]
+# Polls once per second, up to TimeoutSeconds, for a UI node whose text= or
+# content-desc= contains SearchText (case-insensitive substring), then taps
+# its bounds' exact center. Returns $true as soon as it finds and taps a
+# match, $false if nothing matched within the timeout.
+function Invoke-JioTap {
+    param([string]$SearchText, [int]$TimeoutSeconds = 5)
+
+    $elapsed = 0
+    while ($elapsed -lt $TimeoutSeconds) {
+        Run-Quiet uiautomator dump /data/local/tmp/ui.xml
+        $dump = (Sh-OnStb cat /data/local/tmp/ui.xml) -join ""
+        Run-Quiet rm -f /data/local/tmp/ui.xml
+
+        if ($dump) {
+            $nodeMatches = [regex]::Matches($dump, '<node[^>]*>')
+            foreach ($m in $nodeMatches) {
+                $node = $m.Value
+                $textVal = ""; $descVal = ""
+                if ($node -match 'text="([^"]*)"') { $textVal = $Matches[1] }
+                if ($node -match 'content-desc="([^"]*)"') { $descVal = $Matches[1] }
+                $hay = "$textVal $descVal"
+                if ($hay -match [regex]::Escape($SearchText)) {
+                    if ($node -match 'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"') {
+                        $x1 = [int]$Matches[1]; $y1 = [int]$Matches[2]
+                        $x2 = [int]$Matches[3]; $y2 = [int]$Matches[4]
+                        $cx = [int](($x1 + $x2) / 2); $cy = [int](($y1 + $y2) / 2)
+                        Write-Host "  [*] Invoke-JioTap: found `"$SearchText`" at ($cx,$cy) — tapping..."
+                        Run-Quiet input tap $cx $cy
+                        return $true
+                    }
+                }
+            }
+        }
+        Start-Sleep -Seconds 1
+        $elapsed++
+    }
+
+    Write-Host "  [*] Invoke-JioTap: `"$SearchText`" not found within ${TimeoutSeconds}s — skipping."
+    return $false
+}
+
+# Invoke-JioTapCenter — tap the exact center of the current screen, via `wm size`.
+# For canvas/custom-drawn controls (e.g. WARP's power toggle) that expose no
+# XML text/content-desc label for Invoke-JioTap to match against.
+function Invoke-JioTapCenter {
+    $sizeOut = (Sh-OnStb wm size) -join "`n"
+    $cx = 540; $cy = 960
+    if ($sizeOut -match "(\d+)x(\d+)") {
+        $w = [int]$Matches[1]; $h = [int]$Matches[2]
+        if ($w -gt 0 -and $h -gt 0) { $cx = [int]($w / 2); $cy = [int]($h / 2) }
+    }
+    Write-Host "  [*] Invoke-JioTapCenter: tapping screen center at ($cx,$cy)..."
+    Run-Quiet input tap $cx $cy
+}
+
+# ----------------------------------------------------------------------------
 # [1/3] Cloudflare WARP Always-On VPN
 # ----------------------------------------------------------------------------
 $WarpPkg = "com.cloudflare.onedotonedotonedotone"
@@ -78,44 +145,23 @@ function Activate-WarpUi {
         return
     }
 
-    Write-Host "  [*] tun0 not up — launching WARP (D-pad can't reach its mobile-style toggle,"
-    Write-Host "      so this taps it automatically)..."
+    Write-Host "  [*] tun0 not up — launching WARP and tapping through onboarding/toggle/dialogs"
+    Write-Host "      (none of this is reachable with a D-pad)..."
     Run-Quiet monkey -p $WarpPkg -c android.intent.category.LAUNCHER 1
     Start-Sleep -Seconds 3
 
-    $sizeOut = (Sh-OnStb wm size) -join "`n"
-    $cx = 540; $cy = 960
-    if ($sizeOut -match "(\d+)x(\d+)") {
-        $w = [int]$Matches[1]; $h = [int]$Matches[2]
-        if ($w -gt 0 -and $h -gt 0) { $cx = [int]($w / 2); $cy = [int]($h / 2) }
-    }
-    Write-Host "  [*] Tapping WARP's connect toggle at ($cx,$cy)..."
-    Run-Quiet input tap $cx $cy
+    # First-run onboarding screens (only appear on a fresh install — harmless
+    # no-ops via the Invoke-JioTap timeout otherwise).
+    Invoke-JioTap "Get Started" 2 | Out-Null
+    Invoke-JioTap "Done" 2 | Out-Null
+    Invoke-JioTap "Accept" 2 | Out-Null
+
+    # WARP's connect toggle is a custom-drawn canvas switch with no XML label.
+    Invoke-JioTapCenter
     Start-Sleep -Seconds 2
 
-    $winDump = (Sh-OnStb dumpsys window windows) -join "`n"
-    if ($winDump -match "(?i)vpndialogs") {
-        Write-Host "  [*] Android VPN confirmation dialog detected — auto-approving..."
-        Run-Quiet input keyevent 22   # DPAD_RIGHT onto the OK button
-        Start-Sleep -Milliseconds 500
-        Run-Quiet input keyevent 66   # ENTER
-        Start-Sleep -Seconds 1
-
-        $winDump2 = (Sh-OnStb dumpsys window windows) -join "`n"
-        if ($winDump2 -match "(?i)vpndialogs") {
-            Write-Host "  [*] Dialog still open — using uiautomator dump to tap OK precisely..."
-            Run-Quiet uiautomator dump /sdcard/warp_vpn_dialog.xml
-            $dump = (Sh-OnStb cat /sdcard/warp_vpn_dialog.xml) -join "`n"
-            if ($dump -match 'text="OK"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"') {
-                $x1 = [int]$Matches[1]; $y1 = [int]$Matches[2]
-                $x2 = [int]$Matches[3]; $y2 = [int]$Matches[4]
-                $tx = [int](($x1 + $x2) / 2); $ty = [int](($y1 + $y2) / 2)
-                Write-Host "  [*] Tapping OK button at ($tx,$ty)..."
-                Run-Quiet input tap $tx $ty
-            }
-            Run-Quiet rm -f /sdcard/warp_vpn_dialog.xml
-        }
-    }
+    # Android's system VPN confirmation dialog.
+    Invoke-JioTap "OK" 4 | Out-Null
 
     Start-Sleep -Seconds 2
     $tunAfter = (Sh-OnStb ip addr show tun0) -join "`n"

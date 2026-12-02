@@ -261,16 +261,28 @@ via `adb -s <TARGET>` so multiple connected devices never conflict. Every step f
 whether the relevant package is installed and is a no-op otherwise, so the script is safe to
 re-run at any time.
 
+Both scripts also expose two **generic UI automation helpers** — `jio_tap` (bash) /
+`Invoke-JioTap` (PowerShell), and `jio_tap_center` / `Invoke-JioTapCenter` — for any control
+that a D-pad can't reach, whether in a portrait mobile-style APK or an Android system dialog:
+- `jio_tap <SEARCH_TEXT> [TIMEOUT_SECONDS=5]` polls once per second via `uiautomator dump
+  /data/local/tmp/ui.xml`, case-insensitively matches `SEARCH_TEXT` against a node's `text=`
+  or `content-desc=`, and taps the exact center of that node's `bounds`. No-ops (returns
+  non-zero) if nothing matches before the timeout — safe to call speculatively for
+  screens that may or may not appear (e.g. first-run onboarding).
+- `jio_tap_center` reads `wm size` and taps the screen's exact center, for canvas/custom-drawn
+  controls (e.g. WARP's power toggle) that expose no XML text/content-desc label at all.
+When adding a new automation step that needs to click something a D-pad can't reach, reuse
+these two instead of hand-rolling another `uiautomator dump`/coordinate-math block.
+
 1. **Cloudflare WARP Always-On VPN.** Sets `private_dns_mode` to `opportunistic` (so DNS-over-TLS
    doesn't fight WARP's own tunnel), grants `ACTIVATE_VPN`/`RUN_IN_BACKGROUND` appops, whitelists the
    app from battery/App Standby (`am set-standby-bucket active`, `dumpsys deviceidle whitelist +pkg`),
    then sets Android's Always-On VPN (`always_on_vpn_app` / `always_on_vpn_lockdown 0` — **lockdown stays
-   off** so the box doesn't lose Wi-Fi/ADB connectivity if WARP fails to connect at boot). Because a TV
-   D-pad cannot click WARP's mobile-style toggle or the system VPN confirmation dialog
-   (`com.android.vpndialogs`), the script automates it: launches WARP, taps the screen center (from
-   `wm size`), and if a VPN confirmation dialog appears, approves it via `input keyevent 22`/`66`, falling
-   back to a `uiautomator dump` + precise tap on the dialog's "OK" bounds if the keyevent approach doesn't
-   dismiss it.
+   off** so the box doesn't lose Wi-Fi/ADB connectivity if WARP fails to connect at boot). Activation is
+   driven entirely by the helpers above: launches WARP, taps through first-run onboarding
+   (`jio_tap "Get Started" 2`, `jio_tap "Done" 2`, `jio_tap "Accept" 2` — each a no-op if that screen
+   doesn't appear), taps the power toggle (`jio_tap_center`), then approves the system VPN confirmation
+   dialog (`jio_tap "OK" 4`) — zero manual remote clicks for first-time WARP setup.
 2. **2GB RAM & CPU Optimization.** Force-stops idle memory-heavy apps and background live-TV tuners,
    disables non-essential telemetry/bloat packages, caps `max_cached_processes=2`, zeroes all three
    animation scales, runs `pm trim-caches 500M` + `am kill-all`, and prints `free -m`.

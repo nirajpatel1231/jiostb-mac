@@ -94,6 +94,84 @@ detect_series() {
 }
 
 # ----------------------------------------------------------------------------
+# Generic UI automation helpers
+#
+# A Jio remote's D-pad cannot focus/click controls in a portrait mobile-style
+# APK (Cloudflare WARP, Shizuku's pairing screen, ...) or in an Android system
+# dialog (VpnDialogs' "OK", a permission prompt) that wasn't built for D-pad
+# navigation. These two helpers tap such controls directly via coordinates,
+# so any future automation step can reuse them instead of hand-rolling its
+# own uiautomator-dump/tap logic.
+# ----------------------------------------------------------------------------
+
+# jio_tap <SEARCH_TEXT> [TIMEOUT_SECONDS=5]
+# Polls once per second, up to TIMEOUT_SECONDS, for a UI node whose text= or
+# content-desc= contains SEARCH_TEXT (case-insensitive substring), then taps
+# its bounds' exact center. Returns 0 as soon as it finds and taps a match,
+# 1 if nothing matched within the timeout.
+jio_tap() {
+    local search="$1" timeout="${2:-5}" elapsed=0
+    local search_lc; search_lc="$(printf '%s' "$search" | tr '[:upper:]' '[:lower:]')"
+
+    while [ "$elapsed" -lt "$timeout" ]; do
+        runq uiautomator dump /data/local/tmp/ui.xml
+        local dump; dump="$(sh_on_stb cat /data/local/tmp/ui.xml 2>/dev/null)"
+        runq rm -f /data/local/tmp/ui.xml
+
+        if [ -n "$dump" ]; then
+            local flat node_line
+            flat="$(printf '%s' "$dump" | tr -d '\n')"
+            while IFS= read -r node_line; do
+                [ -z "$node_line" ] && continue
+                local text_val desc_val hay
+                text_val="$(printf '%s' "$node_line" | grep -oE 'text="[^"]*"' | head -1 | sed -E 's/text="(.*)"/\1/')"
+                desc_val="$(printf '%s' "$node_line" | grep -oE 'content-desc="[^"]*"' | head -1 | sed -E 's/content-desc="(.*)"/\1/')"
+                hay="$(printf '%s %s' "$text_val" "$desc_val" | tr '[:upper:]' '[:lower:]')"
+                case "$hay" in
+                    *"$search_lc"*)
+                        local bounds x1 y1 x2 y2 cx cy
+                        bounds="$(printf '%s' "$node_line" | grep -oE 'bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | head -1)"
+                        [ -z "$bounds" ] && continue
+                        x1="$(echo "$bounds" | sed -E 's/.*\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\].*/\1/')"
+                        y1="$(echo "$bounds" | sed -E 's/.*\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\].*/\2/')"
+                        x2="$(echo "$bounds" | sed -E 's/.*\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\].*/\3/')"
+                        y2="$(echo "$bounds" | sed -E 's/.*\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\].*/\4/')"
+                        cx=$(((x1 + x2) / 2)); cy=$(((y1 + y2) / 2))
+                        echo "  [*] jio_tap: found \"$search\" at ($cx,$cy) — tapping..."
+                        runq input tap "$cx" "$cy"
+                        return 0
+                        ;;
+                esac
+            done <<EOF
+$(printf '%s' "$flat" | grep -oE '<node[^>]*>')
+EOF
+        fi
+
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+
+    echo "  [*] jio_tap: \"$search\" not found within ${timeout}s — skipping."
+    return 1
+}
+
+# jio_tap_center — tap the exact center of the current screen, via `wm size`.
+# For canvas/custom-drawn controls (e.g. WARP's power toggle) that expose no
+# XML text/content-desc label for jio_tap to match against.
+jio_tap_center() {
+    local res w h cx cy
+    res="$(sh_on_stb wm size 2>/dev/null | grep -oE '[0-9]+x[0-9]+' | tail -1)"
+    w="${res%x*}"; h="${res#*x}"
+    if [ -n "${w:-}" ] && [ -n "${h:-}" ] && [ "$w" -gt 0 ] 2>/dev/null; then
+        cx=$((w / 2)); cy=$((h / 2))
+    else
+        cx=540; cy=960
+    fi
+    echo "  [*] jio_tap_center: tapping screen center at ($cx,$cy)..."
+    runq input tap "$cx" "$cy"
+}
+
+# ----------------------------------------------------------------------------
 # [1/3] Cloudflare WARP Always-On VPN
 # ----------------------------------------------------------------------------
 WARP_PKG="com.cloudflare.onedotonedotonedotone"
@@ -105,49 +183,23 @@ activate_warp_ui() {
         return
     fi
 
-    echo "  [*] tun0 not up — launching WARP (D-pad can't reach its mobile-style toggle,"
-    echo "      so this taps it automatically)..."
+    echo "  [*] tun0 not up — launching WARP and tapping through onboarding/toggle/dialogs"
+    echo "      (none of this is reachable with a D-pad)..."
     runq monkey -p "$WARP_PKG" -c android.intent.category.LAUNCHER 1
     sleep 3
 
-    local res w h cx cy
-    res="$(sh_on_stb wm size 2>/dev/null | grep -oE '[0-9]+x[0-9]+' | tail -1)"
-    w="${res%x*}"; h="${res#*x}"
-    if [ -n "${w:-}" ] && [ -n "${h:-}" ] && [ "$w" -gt 0 ] 2>/dev/null; then
-        cx=$((w / 2)); cy=$((h / 2))
-    else
-        cx=540; cy=960
-    fi
-    echo "  [*] Tapping WARP's connect toggle at ($cx,$cy)..."
-    runq input tap "$cx" "$cy"
+    # First-run onboarding screens (only appear on a fresh install — harmless
+    # no-ops via the jio_tap timeout otherwise).
+    jio_tap "Get Started" 2
+    jio_tap "Done" 2
+    jio_tap "Accept" 2
+
+    # WARP's connect toggle is a custom-drawn canvas switch with no XML label.
+    jio_tap_center
     sleep 2
 
-    if sh_on_stb dumpsys window windows 2>/dev/null | grep -qi "vpndialogs"; then
-        echo "  [*] Android VPN confirmation dialog detected — auto-approving..."
-        runq input keyevent 22   # DPAD_RIGHT onto the OK button
-        sleep 0.5
-        runq input keyevent 66   # ENTER
-        sleep 1
-
-        if sh_on_stb dumpsys window windows 2>/dev/null | grep -qi "vpndialogs"; then
-            echo "  [*] Dialog still open — using uiautomator dump to tap OK precisely..."
-            runq uiautomator dump /sdcard/warp_vpn_dialog.xml
-            local dump bounds x1 y1 x2 y2 tx ty
-            dump="$(sh_on_stb cat /sdcard/warp_vpn_dialog.xml 2>/dev/null)"
-            bounds="$(printf '%s' "$dump" | grep -oE 'text="OK"[^>]*bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' \
-                      | grep -oE '\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]' | head -1)"
-            if [ -n "$bounds" ]; then
-                x1="$(echo "$bounds" | sed -E 's/\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]/\1/')"
-                y1="$(echo "$bounds" | sed -E 's/\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]/\2/')"
-                x2="$(echo "$bounds" | sed -E 's/\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]/\3/')"
-                y2="$(echo "$bounds" | sed -E 's/\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]/\4/')"
-                tx=$(((x1 + x2) / 2)); ty=$(((y1 + y2) / 2))
-                echo "  [*] Tapping OK button at ($tx,$ty)..."
-                runq input tap "$tx" "$ty"
-            fi
-            runq rm -f /sdcard/warp_vpn_dialog.xml
-        fi
-    fi
+    # Android's system VPN confirmation dialog.
+    jio_tap "OK" 4
 
     sleep 2
     if sh_on_stb ip addr show tun0 2>/dev/null | grep -q "tun0"; then
