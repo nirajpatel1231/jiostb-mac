@@ -255,14 +255,14 @@ It is installed and enabled automatically during **1-Click Full Setup**, or sele
 > [!TIP]
 > For complete instructions on permanently replacing the iWedia launcher, configuring custom button mappings, and logging into JioTV+ on any non-Jio ISP using mobile OTP, see the **[`DEBLOAT_GUIDE.md`](DEBLOAT_GUIDE.md)**!
 
-### Cloudflare WARP Always-On VPN & 2GB RAM Optimization (`JIO_STB_SETUP`)
+### Cloudflare WARP (On-Demand) & 2GB RAM Optimization (`JIO_STB_SETUP`)
 
 Beyond the 1-Click debloat script, `JIO_STB_SETUP.sh` / `JIO_STB_SETUP.bat` run a repeatable maintenance
-pass tailored for 2GB-RAM boxes: it turns on Cloudflare 1.1.1.1's **Always-On WARP VPN**, auto-approves the
-D-pad-unreachable VPN confirmation dialog, **automatically split-tunnels the Jio/Indian streaming apps out
-of WARP** (see below), force-stops/disables memory-heavy and telemetry packages (without ever touching the
-packages the stock launcher needs at boot), and re-asserts the box's existing Shizuku / Google Cast /
-sideload-installer setup.
+pass tailored for 2GB-RAM boxes: it configures Cloudflare 1.1.1.1 **but leaves WARP OFF at boot** (see
+why below), **automatically split-tunnels the Jio/Indian streaming apps out of WARP** for whenever it is
+on, force-stops/disables memory-heavy and telemetry packages (without ever touching the packages the stock
+launcher needs at boot), and re-asserts the box's existing Shizuku / Google Cast / sideload-installer
+setup.
 
 ```bash
 # macOS / Linux
@@ -273,19 +273,42 @@ sideload-installer setup.
 JIO_STB_SETUP.bat 192.168.29.50:5555
 ```
 
+> [!NOTE]
+> **Why WARP is off by default:** an Always-On WARP at boot breaks NetMirror's catalog/login API, which
+> returns `bad http status` when the STB's default route is already WARP's egress IP (JioTV+/Hotstar/Saavn
+> similarly expect the native residential IP). So the script deletes `always_on_vpn_app` and sets a clean
+> default Private DNS (`hostname` / `one.one.one.one`) instead — the box boots on Jio's own IP. WARP is
+> only brought up **on demand**, via the `watch-netmirror` sub-command below.
+
+**Watching NetMirror with WARP (fixes 2-minute buffering without breaking its login):** NetMirror's own
+catalog/login API gets rejected over WARP's IP, but playback over Jio's native IP buffers for ~2 minutes
+before it starts. Run:
+```bash
+# macOS / Linux
+./JIO_STB_SETUP.sh watch-netmirror 192.168.29.50:5555
+```
+```powershell
+:: Windows
+JIO_STB_SETUP.bat watch-netmirror 192.168.29.50:5555
+```
+This launches NetMirror first over the native IP (so its catalog/login handshake succeeds), waits for that
+handshake to complete, then brings WARP up underneath it and hands playback back to NetMirror — so the
+actual video stream rides the WARP tunnel while the app's own API calls never see WARP's IP.
+
 **Important tip for Jio apps (JioTV+, JioHotstar, JioSaavn, SonyLIV, Prime Video):** Indian streaming apps
 block VPNs — because WARP routes your traffic through Cloudflare's encrypted tunnel, these apps may show a
-"VPN/Proxy detected" or region error while WARP is connected. `JIO_STB_SETUP` now does this for you
-automatically (via the `jio_tap` D-pad-automation helper, since none of this menu is remote-navigable), but
-to do it by hand inside the 1.1.1.1 app's own **Split Tunneling** screen instead of disabling WARP entirely:
+"VPN/Proxy detected" or region error whenever WARP happens to be connected (e.g. after `watch-netmirror`, or
+if you turn Always-On WARP back on by hand — see below). `JIO_STB_SETUP` pre-configures this exclusion for
+you automatically during the main setup pass (via the `jio_tap` D-pad-automation helper, since none of this
+menu is remote-navigable), but to do it by hand inside the 1.1.1.1 app's own **Split Tunneling** screen:
 1. Open 1.1.1.1 on your TV → click the Menu (`≡`) icon in the top-right → Advanced → Connection options →
    Manage excluded apps.
 2. Add JioTV+, JioHotstar, JioSaavn, SonyLIV, and Prime Video to the excluded list so they bypass WARP and
    use your regular Jio connection, while everything else (e.g. NetMirror) stays routed through WARP.
    Exclusions are saved by the WARP app itself, in its own local storage, the moment each is toggled.
 
-**How to make WARP auto-connect after reboot (Always-On VPN):** `JIO_STB_SETUP` sets this for you, but to
-do it by hand from your Mac/PC's terminal:
+**If you want Always-On WARP instead of on-demand** (not recommended — this is exactly what breaks
+NetMirror's catalog API):
 ```bash
 adb -s <stb_ip>:5555 shell settings put secure always_on_vpn_app com.cloudflare.onedotonedotonedotone
 adb -s <stb_ip>:5555 shell settings put secure always_on_vpn_lockdown 0
@@ -296,7 +319,7 @@ adb -s <stb_ip>:5555 shell settings put secure always_on_vpn_lockdown 0
   during boot before WARP finishes connecting — **never set this to `1`**, or you could get locked out if
   WARP fails to connect.
 
-To disable Always-On VPN at any time:
+To go back to `JIO_STB_SETUP`'s default (WARP off at boot, on-demand via `watch-netmirror`):
 ```bash
 adb -s <stb_ip>:5555 shell settings delete secure always_on_vpn_app
 ```

@@ -34,8 +34,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$SCRIPT_DIR/bin:$PATH"
 
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-    echo "Usage: $0 [STB_IP[:PORT]]   (default: 192.168.29.50:5555)"
+    echo "Usage: $0 [STB_IP[:PORT]]                   Run full setup (default: 192.168.29.50:5555)"
+    echo "       $0 watch-netmirror [STB_IP[:PORT]]   Bring WARP up on demand for NetMirror only"
     exit 0
+fi
+
+# ---- subcommand: watch-netmirror (alias watch_netmirror) ----
+COMMAND="setup"
+if [ "${1:-}" = "watch-netmirror" ] || [ "${1:-}" = "watch_netmirror" ]; then
+    COMMAND="watch-netmirror"
+    shift
 fi
 
 # ---- adb resolution (bin/adb, bin/adb.exe, else PATH) ----
@@ -213,28 +221,89 @@ activate_warp_ui() {
 setup_warp() {
     echo ""
     echo "--------------------------------------------------------------"
-    echo "  [1/3] Cloudflare WARP Always-On VPN"
+    echo "  [1/3] Cloudflare WARP Setup (off at boot — native residential IP)"
     echo "--------------------------------------------------------------"
     if ! pkg_installed "$WARP_PKG"; then
         echo "  [*] $WARP_PKG not installed on this box — skipping WARP setup."
         return
     fi
 
-    echo "  [*] Setting opportunistic Private DNS (avoids DoT clash with WARP)..."
-    runq settings put global private_dns_mode opportunistic
+    # NetMirror's catalog/login API returns "bad http status" when the STB's
+    # default route is already WARP's egress at launch (and JioTV+/Hotstar/
+    # Saavn expect the native residential IP too), so WARP is intentionally
+    # NOT made Always-On here — the box boots on Jio's own IP. Use
+    # watch_netmirror to bring WARP up on demand once an app's handshake
+    # needs the anti-buffering benefit of the tunnel.
+    echo "  [*] Ensuring Always-On VPN is OFF at boot..."
+    runq settings delete secure always_on_vpn_app
 
-    echo "  [*] Granting WARP VPN + background-run permissions..."
+    echo "  [*] Setting clean default Private DNS (hostname / one.one.one.one)..."
+    runq settings put global private_dns_mode hostname
+    runq settings put global private_dns_specifier one.one.one.one
+
+    echo "  [*] Granting WARP VPN + background-run permissions (so it behaves well"
+    echo "      whenever it IS turned on, e.g. via watch_netmirror)..."
     runq appops set "$WARP_PKG" ACTIVATE_VPN allow
     runq appops set "$WARP_PKG" RUN_IN_BACKGROUND allow
     runq am set-standby-bucket "$WARP_PKG" active
     runq dumpsys deviceidle whitelist "+$WARP_PKG"
 
-    echo "  [*] Enabling Always-On VPN (lockdown OFF so ADB/Wi-Fi survive boot)..."
-    runq settings put secure always_on_vpn_app "$WARP_PKG"
-    runq settings put secure always_on_vpn_lockdown 0
-
-    activate_warp_ui
     configure_warp_split_tunnel
+
+    echo "  [+] WARP is configured but left OFF — the box boots on its native Jio IP."
+    echo "      Run with 'watch_netmirror' to bring WARP up on demand for NetMirror."
+}
+
+# ----------------------------------------------------------------------------
+# watch_netmirror — on-demand WARP for NetMirror only
+#
+# NetMirror's catalog/login API rejects requests made over WARP's egress IP
+# ("bad http status"), but playback over Jio's native residential IP buffers
+# for ~2 minutes before it starts. This runs NetMirror's handshake on the
+# clean native IP first, then brings WARP up underneath it before handing
+# playback back — the catalog authenticates, and the actual video stream
+# then rides the WARP tunnel.
+# ----------------------------------------------------------------------------
+NETMIRROR_PKG="app.netmirror.newtv"
+
+watch_netmirror() {
+    echo ""
+    echo "--------------------------------------------------------------"
+    echo "  Launching NetMirror over the native IP, then layering in WARP"
+    echo "--------------------------------------------------------------"
+
+    if ! pkg_installed "$NETMIRROR_PKG"; then
+        echo "  [!] $NETMIRROR_PKG is not installed on this box — aborting."
+        return 1
+    fi
+    if ! pkg_installed "$WARP_PKG"; then
+        echo "  [!] $WARP_PKG is not installed on this box — aborting."
+        return 1
+    fi
+
+    echo "  [*] Step A: force-stopping WARP + NetMirror, resetting DNS, launching NetMirror..."
+    runq am force-stop "$WARP_PKG"
+    runq am force-stop "$NETMIRROR_PKG"
+    runq settings put global private_dns_mode opportunistic
+    runq monkey -p "$NETMIRROR_PKG" -c android.intent.category.LAUNCHER 1
+
+    echo "  [*] Step B: waiting 6s for NetMirror's catalog/login handshake over the native IP..."
+    sleep 6
+
+    echo "  [*] Step C: bringing WARP up (reuses activate_warp_ui, which safely skips the"
+    echo "      toggle tap if tun0 is already active instead of tapping it back off)..."
+    activate_warp_ui
+
+    echo "  [*] Step D: bringing NetMirror back to the foreground..."
+    runq monkey -p "$NETMIRROR_PKG" -c android.intent.category.LAUNCHER 1
+
+    if sh_on_stb ip addr show tun0 2>/dev/null | grep -q "tun0"; then
+        echo "  [+] NetMirror is ready to play — catalog authenticated over the native IP,"
+        echo "      playback now running through the WARP tunnel."
+    else
+        echo "  [!] WARP tunnel did not come up — NetMirror is in the foreground, but"
+        echo "      playback will run over the native IP (expect the ~2min buffering)."
+    fi
 }
 
 # ----------------------------------------------------------------------------
@@ -462,6 +531,11 @@ preserve_core_setup() {
 }
 
 main() {
+    if [ "$COMMAND" = "watch-netmirror" ]; then
+        watch_netmirror
+        return
+    fi
+
     setup_warp
     optimize_ram_cpu
     preserve_core_setup
@@ -470,7 +544,10 @@ main() {
     echo "=============================================================="
     echo "  [DONE] Jio STB setup/recovery pass complete for $TARGET"
     echo "=============================================================="
-    echo "  Disable Always-On VPN anytime with:"
+    echo "  WARP is left OFF by default (native residential IP). To watch NetMirror"
+    echo "  with the anti-buffering WARP tunnel, run:"
+    echo "    $0 watch-netmirror $TARGET"
+    echo "  If Always-On VPN was ever enabled by hand and you want it off again:"
     echo "    $ADB_BIN -s $TARGET shell settings delete secure always_on_vpn_app"
     echo "=============================================================="
 }

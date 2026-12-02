@@ -5,16 +5,30 @@
   Windows counterpart of JIO_STB_SETUP.sh. See that file's header for full
   documentation; this script issues the identical adb/adb-shell commands.
 
-.PARAMETER Target
-  <STB_IP> or <STB_IP>:<PORT>. Defaults to 192.168.29.50:5555.
+.PARAMETER Arg1
+  Either "watch-netmirror" (to run that sub-command only), or the first form of
+  <STB_IP>/<STB_IP>:<PORT> (defaults the target to 192.168.29.50:5555 if omitted).
+
+.PARAMETER Arg2
+  When Arg1 is "watch-netmirror", the optional <STB_IP>/<STB_IP>:<PORT> target.
 #>
 param(
-    [string]$Target = "192.168.29.50:5555"
+    [Parameter(Position = 0)] [string]$Arg1 = "",
+    [Parameter(Position = 1)] [string]$Arg2 = ""
 )
 
 $ErrorActionPreference = "SilentlyContinue"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot  = Split-Path -Parent $ScriptDir
+
+$Command = "setup"
+$Target  = "192.168.29.50:5555"
+if ($Arg1 -eq "watch-netmirror" -or $Arg1 -eq "watch_netmirror") {
+    $Command = "watch-netmirror"
+    if ($Arg2) { $Target = $Arg2 }
+} elseif ($Arg1) {
+    $Target = $Arg1
+}
 
 if ($Target -notmatch ":") { $Target = "$($Target):5555" }
 
@@ -176,28 +190,90 @@ function Activate-WarpUi {
 function Setup-Warp {
     Write-Host ""
     Write-Host "--------------------------------------------------------------"
-    Write-Host "  [1/3] Cloudflare WARP Always-On VPN"
+    Write-Host "  [1/3] Cloudflare WARP Setup (off at boot — native residential IP)"
     Write-Host "--------------------------------------------------------------"
     if (-not (Pkg-Installed $WarpPkg)) {
         Write-Host "  [*] $WarpPkg not installed on this box — skipping WARP setup."
         return
     }
 
-    Write-Host "  [*] Setting opportunistic Private DNS (avoids DoT clash with WARP)..."
-    Run-Quiet settings put global private_dns_mode opportunistic
+    # NetMirror's catalog/login API returns "bad http status" when the STB's
+    # default route is already WARP's egress at launch (and JioTV+/Hotstar/
+    # Saavn expect the native residential IP too), so WARP is intentionally
+    # NOT made Always-On here — the box boots on Jio's own IP. Use
+    # watch-netmirror to bring WARP up on demand once an app's handshake
+    # needs the anti-buffering benefit of the tunnel.
+    Write-Host "  [*] Ensuring Always-On VPN is OFF at boot..."
+    Run-Quiet settings delete secure always_on_vpn_app
 
-    Write-Host "  [*] Granting WARP VPN + background-run permissions..."
+    Write-Host "  [*] Setting clean default Private DNS (hostname / one.one.one.one)..."
+    Run-Quiet settings put global private_dns_mode hostname
+    Run-Quiet settings put global private_dns_specifier one.one.one.one
+
+    Write-Host "  [*] Granting WARP VPN + background-run permissions (so it behaves well"
+    Write-Host "      whenever it IS turned on, e.g. via watch-netmirror)..."
     Run-Quiet appops set $WarpPkg ACTIVATE_VPN allow
     Run-Quiet appops set $WarpPkg RUN_IN_BACKGROUND allow
     Run-Quiet am set-standby-bucket $WarpPkg active
     Run-Quiet dumpsys deviceidle whitelist "+$WarpPkg"
 
-    Write-Host "  [*] Enabling Always-On VPN (lockdown OFF so ADB/Wi-Fi survive boot)..."
-    Run-Quiet settings put secure always_on_vpn_app $WarpPkg
-    Run-Quiet settings put secure always_on_vpn_lockdown 0
-
-    Activate-WarpUi
     Set-WarpSplitTunnel
+
+    Write-Host "  [+] WARP is configured but left OFF — the box boots on its native Jio IP."
+    Write-Host "      Run with 'watch-netmirror' to bring WARP up on demand for NetMirror."
+}
+
+# ----------------------------------------------------------------------------
+# Watch-NetMirror — on-demand WARP for NetMirror only
+#
+# NetMirror's catalog/login API rejects requests made over WARP's egress IP
+# ("bad http status"), but playback over Jio's native residential IP buffers
+# for ~2 minutes before it starts. This runs NetMirror's handshake on the
+# clean native IP first, then brings WARP up underneath it before handing
+# playback back — the catalog authenticates, and the actual video stream
+# then rides the WARP tunnel.
+# ----------------------------------------------------------------------------
+$NetMirrorPkg = "app.netmirror.newtv"
+
+function Watch-NetMirror {
+    Write-Host ""
+    Write-Host "--------------------------------------------------------------"
+    Write-Host "  Launching NetMirror over the native IP, then layering in WARP"
+    Write-Host "--------------------------------------------------------------"
+
+    if (-not (Pkg-Installed $NetMirrorPkg)) {
+        Write-Host "  [!] $NetMirrorPkg is not installed on this box — aborting."
+        return
+    }
+    if (-not (Pkg-Installed $WarpPkg)) {
+        Write-Host "  [!] $WarpPkg is not installed on this box — aborting."
+        return
+    }
+
+    Write-Host "  [*] Step A: force-stopping WARP + NetMirror, resetting DNS, launching NetMirror..."
+    Run-Quiet am force-stop $WarpPkg
+    Run-Quiet am force-stop $NetMirrorPkg
+    Run-Quiet settings put global private_dns_mode opportunistic
+    Run-Quiet monkey -p $NetMirrorPkg -c android.intent.category.LAUNCHER 1
+
+    Write-Host "  [*] Step B: waiting 6s for NetMirror's catalog/login handshake over the native IP..."
+    Start-Sleep -Seconds 6
+
+    Write-Host "  [*] Step C: bringing WARP up (reuses Activate-WarpUi, which safely skips the"
+    Write-Host "      toggle tap if tun0 is already active instead of tapping it back off)..."
+    Activate-WarpUi
+
+    Write-Host "  [*] Step D: bringing NetMirror back to the foreground..."
+    Run-Quiet monkey -p $NetMirrorPkg -c android.intent.category.LAUNCHER 1
+
+    $tunAfter = (Sh-OnStb ip addr show tun0) -join "`n"
+    if ($tunAfter -match "tun0") {
+        Write-Host "  [+] NetMirror is ready to play — catalog authenticated over the native IP,"
+        Write-Host "      playback now running through the WARP tunnel."
+    } else {
+        Write-Host "  [!] WARP tunnel did not come up — NetMirror is in the foreground, but"
+        Write-Host "      playback will run over the native IP (expect the ~2min buffering)."
+    }
 }
 
 # ----------------------------------------------------------------------------
@@ -393,6 +469,11 @@ function Preserve-CoreSetup {
     Run-Quiet settings put global captive_portal_detection_enabled 0
 }
 
+if ($Command -eq "watch-netmirror") {
+    Watch-NetMirror
+    return
+}
+
 Setup-Warp
 Optimize-RamCpu
 Preserve-CoreSetup
@@ -401,6 +482,9 @@ Write-Host ""
 Write-Host "=============================================================="
 Write-Host "  [DONE] Jio STB setup/recovery pass complete for $Target"
 Write-Host "=============================================================="
-Write-Host "  Disable Always-On VPN anytime with:"
+Write-Host "  WARP is left OFF by default (native residential IP). To watch NetMirror"
+Write-Host "  with the anti-buffering WARP tunnel, run:"
+Write-Host "    $($MyInvocation.MyCommand.Name) watch-netmirror $Target"
+Write-Host "  If Always-On VPN was ever enabled by hand and you want it off again:"
 Write-Host "    $AdbBin -s $Target shell settings delete secure always_on_vpn_app"
 Write-Host "=============================================================="

@@ -253,13 +253,24 @@ adb shell pm grant com.hamondev.shevery android.permission.PACKAGE_USAGE_STATS
 
 ---
 
-### Protocol E: WARP Always-On VPN, RAM/CPU Optimization & Core-Setup Preservation
+### Protocol E: On-Demand WARP, RAM/CPU Optimization & Core-Setup Preservation
 `JIO_STB_SETUP.sh` (macOS/Linux) and `JIO_STB_SETUP.bat` → `scripts\start-jio-stb-setup.ps1` (Windows) run a
 repeatable maintenance pass on an **already ADB-unlocked** STB. Both take an optional
 `<STB_IP>` or `<STB_IP>:<PORT>` argument (default `192.168.29.50:5555`) and always target
 via `adb -s <TARGET>` so multiple connected devices never conflict. Every step first checks
 whether the relevant package is installed and is a no-op otherwise, so the script is safe to
-re-run at any time.
+re-run at any time. Running either script with a leading `watch-netmirror` argument (e.g.
+`./JIO_STB_SETUP.sh watch-netmirror <STB_IP>`) skips the full setup pass entirely and runs
+only the `watch_netmirror`/`Watch-NetMirror` step described below.
+
+> ⚠️ **WARP is intentionally left OFF at boot, not Always-On.** An earlier version of this
+> protocol set `always_on_vpn_app`/`always_on_vpn_lockdown` so WARP connected automatically at
+> boot. That broke NetMirror (`app.netmirror.newtv`): its catalog/login API returns
+> `bad http status` when the STB's default route is already WARP's egress IP (and
+> JioTV+/Hotstar/Saavn similarly expect the native residential IP). The script now explicitly
+> runs `settings delete secure always_on_vpn_app` so the box boots on Jio's own IP, and sets a
+> clean default Private DNS (`private_dns_mode hostname` / `private_dns_specifier
+> one.one.one.one`) instead. WARP is brought up **on demand** only, via `watch_netmirror` below.
 
 Both scripts also expose two **generic UI automation helpers** — `jio_tap` (bash) /
 `Invoke-JioTap` (PowerShell), and `jio_tap_center` / `Invoke-JioTapCenter` — for any control
@@ -274,22 +285,32 @@ that a D-pad can't reach, whether in a portrait mobile-style APK or an Android s
 When adding a new automation step that needs to click something a D-pad can't reach, reuse
 these two instead of hand-rolling another `uiautomator dump`/coordinate-math block.
 
-1. **Cloudflare WARP Always-On VPN.** Sets `private_dns_mode` to `opportunistic` (so DNS-over-TLS
-   doesn't fight WARP's own tunnel), grants `ACTIVATE_VPN`/`RUN_IN_BACKGROUND` appops, whitelists the
-   app from battery/App Standby (`am set-standby-bucket active`, `dumpsys deviceidle whitelist +pkg`),
-   then sets Android's Always-On VPN (`always_on_vpn_app` / `always_on_vpn_lockdown 0` — **lockdown stays
-   off** so the box doesn't lose Wi-Fi/ADB connectivity if WARP fails to connect at boot). Activation is
-   driven entirely by the helpers above: launches WARP, taps through first-run onboarding
-   (`jio_tap "Get Started" 2`, `jio_tap "Done" 2`, `jio_tap "Accept" 2` — each a no-op if that screen
-   doesn't appear), taps the power toggle (`jio_tap_center`), then approves the system VPN confirmation
-   dialog (`jio_tap "OK" 4`) — zero manual remote clicks for first-time WARP setup. Immediately after,
-   `configure_warp_split_tunnel`/`Set-WarpSplitTunnel` drives 1.1.1.1's own Menu (≡) → Advanced →
-   Connection options → Manage excluded apps screen via `jio_tap`, then excludes JioTV+, JioHotstar,
-   JioSaavn, SonyLIV, and Prime Video from the tunnel (these Indian streaming apps otherwise show a
-   "VPN/Proxy detected" error) — WARP persists each exclusion to its own local storage as it's toggled.
-   Each navigation hop is gated: a missing "Advanced" or "Manage excluded apps" screen aborts the rest of
-   this sub-step (logged, non-fatal to the overall script) rather than tapping blind on an unexpected
-   screen; "Connection options" is the one optional hop, since not every WARP build inserts it.
+1. **Cloudflare WARP Setup (off at boot).** Deletes `always_on_vpn_app`, sets the clean default
+   Private DNS (`hostname` / `one.one.one.one`), grants `ACTIVATE_VPN`/`RUN_IN_BACKGROUND` appops, and
+   whitelists the app from battery/App Standby (`am set-standby-bucket active`, `dumpsys deviceidle
+   whitelist +pkg`) so WARP behaves well whenever it's later turned on — but does **not** launch or
+   connect WARP itself. It then runs `configure_warp_split_tunnel`/`Set-WarpSplitTunnel`, which drives
+   1.1.1.1's own Menu (≡) → Advanced → Connection options → Manage excluded apps screen via `jio_tap`,
+   and excludes JioTV+, JioHotstar, JioSaavn, SonyLIV, and Prime Video from the tunnel (these Indian
+   streaming apps otherwise show a "VPN/Proxy detected" error whenever WARP happens to be connected) —
+   WARP persists each exclusion to its own local storage as it's toggled. Each navigation hop is gated: a
+   missing "Advanced" or "Manage excluded apps" screen aborts the rest of this sub-step (logged,
+   non-fatal to the overall script) rather than tapping blind on an unexpected screen; "Connection
+   options" is the one optional hop, since not every WARP build inserts it.
+
+   **`watch_netmirror` / `Watch-NetMirror`** (invoked via the `watch-netmirror` CLI sub-command) is the
+   one place WARP is actually connected, and only for NetMirror's benefit:
+   - **Step A:** force-stops both WARP and NetMirror, sets `private_dns_mode opportunistic`, and
+     launches NetMirror (`monkey -p app.netmirror.newtv -c android.intent.category.LAUNCHER 1`).
+   - **Step B:** waits 6s for NetMirror's catalog/login handshake to complete over the native IP.
+   - **Step C:** reuses `activate_warp_ui`/`Activate-WarpUi` (the same first-run-onboarding + power-toggle
+     + VPN-dialog flow from the old Always-On path above) to bring WARP up. Reusing it rather than
+     re-implementing a bare `jio_tap_center` tap matters: that function checks `ip addr show tun0` first
+     and skips the toggle entirely if WARP is already connected — a bare unconditional tap would instead
+     toggle an already-on WARP back **off**, which is exactly the opposite of what a second
+     `watch_netmirror` call (or WARP already being on for any other reason) should do.
+   - **Step D:** brings NetMirror back to the foreground (`monkey -p app.netmirror.newtv ...` again) so
+     playback proceeds through the now-connected WARP tunnel.
 2. **2GB RAM & CPU Optimization.** Force-stops idle memory-heavy apps and background live-TV tuners,
    disables non-essential telemetry/bloat packages, caps `max_cached_processes=2`, zeroes all three
    animation scales, runs `pm trim-caches 500M` + `am kill-all`, and prints `free -m`.
